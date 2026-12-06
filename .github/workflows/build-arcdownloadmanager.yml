@@ -33,13 +33,18 @@ on:
         options:
           - android-ci
           - release
+      publish_release:
+        description: "Automatically publish signed APK to GitHub Releases"
+        required: false
+        default: true
+        type: boolean
 
 concurrency:
   group: build-arcdownloadmanager-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -219,6 +224,7 @@ jobs:
             --no-daemon --console=plain
 
       - name: Rename, verify signature, and inspect APK
+        id: inspect
         env:
           EDITION: ${{ steps.params.outputs.edition }}
           ABI: ${{ steps.params.outputs.abi }}
@@ -248,11 +254,19 @@ jobs:
           (cd "$OUT_DIR" && sha256sum "${APK_FILE_NAME}.apk" > "${APK_FILE_NAME}.apk.sha256")
           SIZE_HR=$(du -h "$OUT_APK" | cut -f1)
           SHA256=$(cut -d' ' -f1 "$OUT_DIR/${APK_FILE_NAME}.apk.sha256")
+          CARGO_VERSION=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+
+          {
+            echo "size_hr=$SIZE_HR"
+            echo "sha256=$SHA256"
+            echo "cargo_version=$CARGO_VERSION"
+          } >> "$GITHUB_OUTPUT"
 
           {
             echo "## ${APK_DISPLAY_NAME} APK Built Successfully"
             echo ""
             echo "- **File:** \`${APK_FILE_NAME}.apk\` (${SIZE_HR})"
+            echo "- **Version:** \`${CARGO_VERSION}\`"
             echo "- **App Label:** ${APK_DISPLAY_NAME}"
             echo "- **Edition:** \`${EDITION}\`"
             echo "- **ABI:** \`${ABI}\`"
@@ -267,3 +281,53 @@ jobs:
           path: ${{ runner.temp }}/out/
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish signed APK to GitHub Releases
+        if: ${{ inputs.publish_release != false }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK_FILE_NAME: ${{ steps.params.outputs.apk_file_name }}
+          APK_DISPLAY_NAME: ${{ steps.params.outputs.apk_display_name }}
+          EDITION: ${{ steps.params.outputs.edition }}
+          ABI: ${{ steps.params.outputs.abi }}
+          CARGO_PROFILE: ${{ steps.params.outputs.cargo_profile }}
+          CARGO_VERSION: ${{ steps.inspect.outputs.cargo_version }}
+          SIZE_HR: ${{ steps.inspect.outputs.size_hr }}
+          SHA256: ${{ steps.inspect.outputs.sha256 }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          DATE_STAMP=$(date -u +%Y%m%d)
+          TAG="arc-${CARGO_VERSION}-${DATE_STAMP}-${SHORT_SHA}"
+          OUT_DIR="$RUNNER_TEMP/out"
+
+          NOTES=$(cat <<EOF
+          ## ${APK_DISPLAY_NAME} ${CARGO_VERSION} (Android)
+
+          Signed Release APK built from source with **Rust** (\`cargo-ndk\` + Gradle) via GitHub Actions (run [#${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})).
+
+          ### Build Details
+          - **File:** \`${APK_FILE_NAME}.apk\` (${SIZE_HR})
+          - **App Name:** ${APK_DISPLAY_NAME}
+          - **Version:** \`${CARGO_VERSION}\` (commit \`${SHORT_SHA}\`)
+          - **Edition:** \`${EDITION}\`
+          - **Architecture:** \`${ABI}\`
+          - **Rust Profile:** \`${CARGO_PROFILE}\`
+          - **SHA-256:** \`${SHA256}\`
+          EOF
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$OUT_DIR/${APK_FILE_NAME}.apk" \
+              "$OUT_DIR/${APK_FILE_NAME}.apk.sha256" \
+              --clobber
+            gh release edit "$TAG" --notes "$NOTES" --latest
+          else
+            gh release create "$TAG" \
+              "$OUT_DIR/${APK_FILE_NAME}.apk" \
+              "$OUT_DIR/${APK_FILE_NAME}.apk.sha256" \
+              --target "$GITHUB_SHA" \
+              --title "${APK_DISPLAY_NAME} ${CARGO_VERSION} (${ABI}, ${DATE_STAMP})" \
+              --notes "$NOTES" \
+              --latest
+          fi
