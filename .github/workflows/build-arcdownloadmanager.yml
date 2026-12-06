@@ -1,0 +1,269 @@
+name: Build ArcDownloadManager APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_name:
+        description: "Output APK & Android app display name"
+        required: false
+        default: "ArcDownloadManager"
+        type: string
+      edition:
+        description: "App edition (full = with YouTube & yt-dlp updates; play = Google Play edition)"
+        required: false
+        default: "full"
+        type: choice
+        options:
+          - full
+          - play
+      abi:
+        description: "Target Android ABI (arm64-v8a for modern Android phones)"
+        required: false
+        default: "arm64-v8a"
+        type: choice
+        options:
+          - arm64-v8a
+          - armeabi-v7a
+          - x86_64
+      cargo_profile:
+        description: "Rust Cargo profile (android-ci = fast optimized build; release = full fat LTO)"
+        required: false
+        default: "android-ci"
+        type: choice
+        options:
+          - android-ci
+          - release
+
+concurrency:
+  group: build-arcdownloadmanager-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  NDK_VERSION: "28.2.13676358"
+  GRADLE_VERSION: "8.14.3"
+  CARGO_NDK_VERSION: "4.1.2"
+
+jobs:
+  build-apk:
+    name: Build ${{ inputs.apk_name || 'ArcDownloadManager' }} (${{ inputs.edition || 'full' }}, ${{ inputs.abi || 'arm64-v8a' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Resolve build parameters
+        id: params
+        env:
+          RAW_APK_NAME: ${{ inputs.apk_name || 'ArcDownloadManager' }}
+          EDITION: ${{ inputs.edition || 'full' }}
+          ABI: ${{ inputs.abi || 'arm64-v8a' }}
+          CARGO_PROFILE: ${{ inputs.cargo_profile || 'android-ci' }}
+        run: |
+          SAFE_FILE_NAME=$(printf '%s' "$RAW_APK_NAME" | tr -cd 'A-Za-z0-9._-')
+          if [ -z "$SAFE_FILE_NAME" ]; then
+            SAFE_FILE_NAME="ArcDownloadManager"
+          fi
+          case "$ABI" in
+            arm64-v8a)   RUST_TRIPLE="aarch64-linux-android" ;;
+            armeabi-v7a) RUST_TRIPLE="armv7-linux-androideabi" ;;
+            x86_64)      RUST_TRIPLE="x86_64-linux-android" ;;
+            *) echo "Unsupported ABI: $ABI" >&2; exit 1 ;;
+          esac
+          EDITION_CAP="${EDITION^}"
+          {
+            echo "apk_display_name=$RAW_APK_NAME"
+            echo "apk_file_name=$SAFE_FILE_NAME"
+            echo "edition=$EDITION"
+            echo "edition_cap=$EDITION_CAP"
+            echo "abi=$ABI"
+            echo "rust_triple=$RUST_TRIPLE"
+            echo "cargo_profile=$CARGO_PROFILE"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Cache cargo-ndk
+        id: cargo-ndk
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: cargo-ndk-${{ env.CARGO_NDK_VERSION }}-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Setup Rust for Android
+        env:
+          RUST_TRIPLE: ${{ steps.params.outputs.rust_triple }}
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add "$RUST_TRIPLE"
+          if [ "${{ steps.cargo-ndk.outputs.cache-hit }}" != "true" ]; then
+            cargo install cargo-ndk --version "$CARGO_NDK_VERSION" --locked
+          fi
+          rustc --version
+          cargo ndk --version
+
+      - name: Install Android NDK
+        run: |
+          { yes || true; } | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Install Linux build dependencies (CMake & libclang for BoringSSL)
+        timeout-minutes: 20
+        run: |
+          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' | sudo tee /etc/apt/apt.conf.d/80-mdm-ci >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y cmake libclang-dev
+
+      - name: Build or restore FFmpeg for Android
+        uses: ./.github/actions/ffmpeg-android
+        with:
+          abis: ${{ steps.params.outputs.abi }}
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: arc-android-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: arc-android-cargo-
+
+      - name: Set Android app display name
+        env:
+          APP_DISPLAY_NAME: ${{ steps.params.outputs.apk_display_name }}
+        run: |
+          python3 - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          path = "android/app/src/main/res/values/strings.xml"
+          tree = ET.parse(path)
+          root = tree.getroot()
+          name = os.environ["APP_DISPLAY_NAME"]
+          found = False
+          for el in root.findall("string"):
+              if el.get("name") == "app_name":
+                  el.text = name
+                  found = True
+                  break
+          assert found, "app_name not found in strings.xml"
+          tree.write(path, encoding="utf-8", xml_declaration=True)
+          PY
+          cat android/app/src/main/res/values/strings.xml
+
+      - name: Configure release signing keystore
+        env:
+          ARC_KEYSTORE_BASE64: ${{ secrets.ARC_KEYSTORE_BASE64 }}
+          ARC_KEYSTORE_PASSWORD: ${{ secrets.ARC_KEYSTORE_PASSWORD }}
+          ARC_KEY_ALIAS: ${{ secrets.ARC_KEY_ALIAS }}
+          ARC_KEY_PASSWORD: ${{ secrets.ARC_KEY_PASSWORD }}
+        run: |
+          KS_DIR="$RUNNER_TEMP/keystore"
+          mkdir -p "$KS_DIR"
+          chmod 700 "$KS_DIR"
+          KS_FILE="$KS_DIR/release.p12"
+          PROPS_FILE="$KS_DIR/keystore.properties"
+
+          if [ -n "$ARC_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ARC_KEYSTORE_BASE64" | base64 --decode > "$KS_FILE"
+            STORE_PASS="$ARC_KEYSTORE_PASSWORD"
+            KEY_ALIAS="${ARC_KEY_ALIAS:-arcdownloadmanager}"
+            KEY_PASS="${ARC_KEY_PASSWORD:-$STORE_PASS}"
+            echo "Using persistent release keystore from repository secrets."
+          else
+            STORE_PASS="arcdm-ephemeral-keystore"
+            KEY_ALIAS="arcdownloadmanager"
+            KEY_PASS="$STORE_PASS"
+            keytool -genkeypair -v \
+              -keystore "$KS_FILE" \
+              -storetype PKCS12 \
+              -storepass "$STORE_PASS" \
+              -alias "$KEY_ALIAS" \
+              -keypass "$KEY_PASS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=ArcDownloadManager, O=Arcsky15, C=ID"
+            echo "::warning::ARC_KEYSTORE_BASE64 secret not set; generated an ephemeral keystore."
+          fi
+
+          chmod 600 "$KS_FILE"
+          cat > "$PROPS_FILE" <<EOF
+          storeFile=$KS_FILE
+          storePassword=$STORE_PASS
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASS
+          EOF
+          chmod 600 "$PROPS_FILE"
+          echo "MDM_ANDROID_KEYSTORE_PROPS=$PROPS_FILE" >> "$GITHUB_ENV"
+
+      - name: Build signed Release APK with Rust (cargo-ndk + Gradle)
+        env:
+          EDITION_CAP: ${{ steps.params.outputs.edition_cap }}
+          ABI: ${{ steps.params.outputs.abi }}
+          CARGO_PROFILE: ${{ steps.params.outputs.cargo_profile }}
+        run: |
+          gradle -p android "assemble${EDITION_CAP}Release" \
+            -Pmdm.abis="$ABI" \
+            -Pmdm.cargoProfile="$CARGO_PROFILE" \
+            -Pmdm.requireSigning=true \
+            --no-daemon --console=plain
+
+      - name: Rename, verify signature, and inspect APK
+        env:
+          EDITION: ${{ steps.params.outputs.edition }}
+          ABI: ${{ steps.params.outputs.abi }}
+          APK_FILE_NAME: ${{ steps.params.outputs.apk_file_name }}
+          APK_DISPLAY_NAME: ${{ steps.params.outputs.apk_display_name }}
+          CARGO_PROFILE: ${{ steps.params.outputs.cargo_profile }}
+        run: |
+          APK_SRC=$(find "android/app/build/outputs/apk/${EDITION}/release" -maxdepth 1 -name '*.apk' | head -n 1)
+          if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
+            echo "Built APK not found under android/app/build/outputs/apk/${EDITION}/release" >&2
+            ls -laR "android/app/build/outputs/apk/" || true
+            exit 1
+          fi
+
+          OUT_DIR="$RUNNER_TEMP/out"
+          mkdir -p "$OUT_DIR"
+          OUT_APK="$OUT_DIR/${APK_FILE_NAME}.apk"
+          cp "$APK_SRC" "$OUT_APK"
+
+          APKSIGNER=$(ls -1 "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --verbose --print-certs "$OUT_APK"
+
+          for lib in libmdm.so lib7zz.so libffmpeg.so libpython.so libqjs.so; do
+            unzip -l "$OUT_APK" | grep -q "lib/${ABI}/${lib}" || { echo "Missing lib/${ABI}/${lib} in APK" >&2; exit 1; }
+          done
+
+          (cd "$OUT_DIR" && sha256sum "${APK_FILE_NAME}.apk" > "${APK_FILE_NAME}.apk.sha256")
+          SIZE_HR=$(du -h "$OUT_APK" | cut -f1)
+          SHA256=$(cut -d' ' -f1 "$OUT_DIR/${APK_FILE_NAME}.apk.sha256")
+
+          {
+            echo "## ${APK_DISPLAY_NAME} APK Built Successfully"
+            echo ""
+            echo "- **File:** \`${APK_FILE_NAME}.apk\` (${SIZE_HR})"
+            echo "- **App Label:** ${APK_DISPLAY_NAME}"
+            echo "- **Edition:** \`${EDITION}\`"
+            echo "- **ABI:** \`${ABI}\`"
+            echo "- **Rust Profile:** \`${CARGO_PROFILE}\`"
+            echo "- **SHA-256:** \`${SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.params.outputs.apk_file_name }}-${{ steps.params.outputs.edition }}-${{ steps.params.outputs.abi }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 30
